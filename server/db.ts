@@ -141,6 +141,12 @@ for (const [name, type] of [["face_status", "TEXT NOT NULL DEFAULT 'pending'"]])
 // Small key/value store for host-page switches that must survive a restart
 db.exec("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 
+// Capture files the host deleted from the kiosk (path without its extension, so a RAW twin
+// counts too). The watcher's catch-up after a restart must not bring them back.
+db.exec(
+  "CREATE TABLE IF NOT EXISTS ignored_files (stem TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
+);
+
 const contactColumns = db.prepare("PRAGMA table_info(contacts)").all() as { name: string }[];
 for (const [name, type] of [
   ["attempts", "INTEGER NOT NULL DEFAULT 0"],

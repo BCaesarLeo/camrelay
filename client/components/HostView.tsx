@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useStore } from "../hooks/useStore";
 import { GuestMatcher } from "./GuestMatcher";
 import { DeliveryPanel } from "./DeliveryPanel";
+import { HostPhotos, PanelBoundary, useWideLayout } from "./HostPhotos";
 import type { Event } from "../../shared/types";
 
 interface CardStats {
@@ -56,6 +57,24 @@ export function HostView() {
   const [faces, setFaces] = useState<FaceStats | null>(null);
   const [selectScreen, setSelectScreen] = useState<"new" | "classic" | null>(null);
   const [cardText, setCardText] = useState<string | null>(null);
+  // Wide screens (the laptop): controls on the left, live photo panel filling the rest.
+  // Narrow screens: the photo panel sits above the controls and the page scrolls.
+  const wide = useWideLayout();
+  // The session of the photo on screen in the photo panel, marked in the session list below
+  const [previewSession, setPreviewSession] = useState<string | null>(null);
+  const wideRef = useRef(wide);
+  wideRef.current = wide;
+  const onPreview = useCallback((sessionId: string | null, reveal: boolean) => {
+    setPreviewSession(sessionId);
+    // The host picked a photo: bring its session into view in the list (side-by-side layout only,
+    // where the list scrolls on its own and the photo stays put)
+    if (!reveal || !sessionId || !wideRef.current) return;
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-session-row="${CSS.escape(sessionId)}"]`)
+        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }, []);
   useEffect(() => {
     loadConfig();
     loadSessions();
@@ -156,8 +175,18 @@ export function HostView() {
     return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   };
 
+  const photoPanel = (
+    <div style={wide ? styles.photosWide : styles.photosNarrow}>
+      <PanelBoundary>
+        <HostPhotos onPreview={onPreview} />
+      </PanelBoundary>
+    </div>
+  );
+
   return (
-    <div style={styles.container}>
+    <div style={wide ? styles.shellWide : styles.shellNarrow}>
+    {!wide && photoPanel}
+    <div style={wide ? { ...styles.container, ...styles.containerWide } : { ...styles.container, ...styles.containerNarrow }}>
       <div style={styles.header}>
         <span style={styles.brand}>StudioRelay</span>
         <span style={styles.label}>Host</span>
@@ -490,12 +519,21 @@ export function HostView() {
         {/* Session list */}
         <div style={styles.sessionList}>
           {sessions.map((s) => (
-            <div key={s.id} style={{ ...styles.sessionItem, borderLeftColor: s.color }}>
+            <div
+              key={s.id}
+              data-session-row={s.id}
+              style={{
+                ...styles.sessionItem,
+                borderLeftColor: s.color,
+                ...(s.id === previewSession ? styles.sessionItemPreview : {}),
+              }}
+            >
               <span style={{ ...styles.sessionNum, color: s.color }}>
                 {String(s.sessionNumber).padStart(2, "0")}
               </span>
               <span style={styles.sessionTime}>{formatTime(s.createdAt)}</span>
               <span style={styles.sessionPhotos}>{s.photoCount} photos</span>
+              {s.id === previewSession && <span style={styles.sessionViewing}>On screen</span>}
               {s.status === "active" ? (
                 <span style={styles.sessionLive}>Live</span>
               ) : (
@@ -524,10 +562,18 @@ export function HostView() {
         <GuestMatcher />
       </div>
     </div>
+    {wide && photoPanel}
+    </div>
   );
 }
 
 const styles: Record<string, React.CSSProperties> = {
+  shellWide: { display: "flex", height: "100%", background: "#0a0a0a" },
+  shellNarrow: { height: "100%", overflow: "auto", background: "#0a0a0a" },
+  containerWide: { flex: "0 0 480px", width: 480, maxWidth: 480, margin: 0, padding: "24px 24px 60px" },
+  containerNarrow: { height: "auto", overflow: "visible" },
+  photosWide: { flex: 1, minWidth: 0, height: "100%", borderLeft: "1px solid #161616" },
+  photosNarrow: { height: "62vh", minHeight: 340, borderBottom: "1px solid #161616" },
   container: {
     height: "100%",
     overflow: "auto",
@@ -580,6 +626,8 @@ const styles: Record<string, React.CSSProperties> = {
   sessionMeta: { marginLeft: "auto", fontSize: 12, color: "#555", fontWeight: 300 },
   newSessionBtn: { width: "100%", padding: "14px", fontSize: 13, fontWeight: 400, letterSpacing: "0.1em", textTransform: "uppercase" as const, color: "#fff", background: "#5C4B51", border: "none", fontFamily: "inherit", cursor: "pointer", marginBottom: 12 },
   sessionList: { display: "flex", flexDirection: "column" as const, gap: 3 },
+  sessionItemPreview: { background: "#1f1a10", boxShadow: "inset 0 0 0 1px rgba(243, 181, 98, 0.75)" },
+  sessionViewing: { fontSize: 10, color: "#F3B562", letterSpacing: "0.08em", textTransform: "uppercase" as const, whiteSpace: "nowrap" as const },
   sessionItem: { display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", background: "#0e0e0e", borderLeft: "3px solid transparent", fontSize: 13 },
   sessionNum: { fontWeight: 600, fontFamily: "monospace", width: 28 },
   sessionTime: { fontSize: 12, color: "#555", fontWeight: 300 },

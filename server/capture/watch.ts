@@ -20,10 +20,21 @@ function hasJpegTwin(rawPath: string): boolean {
 
 const CATCH_UP_WINDOW_MS = 20 * 60_000;
 const known = db.prepare("SELECT 1 FROM photos WHERE original_path = ?");
+const ignoredAt = db.prepare("SELECT created_at FROM ignored_files WHERE stem = ?");
+
+// The host deleted this frame from the kiosk (see DELETE /api/photos/:photoId). A file written
+// after the delete is a new frame that happens to reuse the name, so it is not ignored.
+function deletedByHost(file: string, mtimeMs: number): boolean {
+  const stem = file.slice(0, -path.extname(file).length);
+  const row = ignoredAt.get(stem) as { created_at: string } | undefined;
+  if (!row) return false;
+  return mtimeMs <= new Date(row.created_at.replace(" ", "T") + "Z").getTime();
+}
 
 function catchUp() {
   const since = Date.now() - CATCH_UP_WINDOW_MS;
   const found: string[] = [];
+  const mtimes = new Map<string, number>();
   const walk = (dir: string) => {
     let entries: fs.Dirent[] = [];
     try {
@@ -37,7 +48,11 @@ function catchUp() {
       if (e.isDirectory()) walk(full);
       else if (e.isFile() && isSupportedImage(full)) {
         try {
-          if (fs.statSync(full).mtimeMs >= since) found.push(full);
+          const mtimeMs = fs.statSync(full).mtimeMs;
+          if (mtimeMs >= since) {
+            found.push(full);
+            mtimes.set(full, mtimeMs);
+          }
         } catch {}
       }
     }
@@ -46,6 +61,7 @@ function catchUp() {
   for (const file of found.sort()) {
     if (processed.has(file) || known.get(file)) continue;
     if (isSupportedRaw(file) && hasJpegTwin(file)) continue;
+    if (deletedByHost(file, mtimes.get(file) ?? 0)) continue;
     processed.add(file);
     console.log(`[watch] Catching up on ${path.basename(file)} (arrived while the kiosk was down)`);
     incrementCaptureCount();
