@@ -10,7 +10,7 @@ import {
   getSessionById,
 } from "./sessions.js";
 import { getActiveEventId } from "./events.js";
-import { enhancementsOfEvent, enhanceAvailability, forgetEnhancementsOf } from "../ai/enhance.js";
+import { enhancementsOfEvent, enhanceAvailability, autoEnhanceOn, forgetEnhancementsOf } from "../enhance/enhance.js";
 import type { Photo } from "../../shared/types.js";
 
 const getPhotos = db.prepare(`
@@ -103,14 +103,14 @@ export async function photoRoutes(app: FastifyInstance) {
   // Host page: the newest photos of the active event, newest first, for the live photo panel
   app.get<{ Querystring: { limit?: string } }>("/api/photos/latest", async (req) => {
     const eventId = getActiveEventId();
-    if (!eventId) return { total: 0, photos: [], enhance: enhanceAvailability() };
+    if (!eventId) return { total: 0, photos: [], enhance: { ...enhanceAvailability(), auto: autoEnhanceOn() } };
     const limit = Math.min(2000, Math.max(1, Number(req.query?.limit) || 120));
     const rows = getLatestPhotos.all(eventId, limit) as any[];
     const { total } = countEventPhotos.get(eventId) as { total: number };
     const enhanced = enhancementsOfEvent(eventId);
     return {
       total,
-      enhance: enhanceAvailability(), // can the host ask for an enhanced version right now
+      enhance: { ...enhanceAvailability(), auto: autoEnhanceOn() }, // can a photo be enhanced right now, and is every new one
       photos: rows.map((row) => ({
         ...rowToPhoto(row),
         sessionNumber: row.session_number,

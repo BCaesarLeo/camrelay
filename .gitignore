@@ -17,6 +17,3 @@ scripts/ancc_easter_delivery.py
 assets/face/*.onnx
 face/venv/
 face/service.pid
-
-# built from native/PersonMask.swift (swiftc -O -o native/person-mask native/PersonMask.swift)
-native/person-mask

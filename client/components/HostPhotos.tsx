@@ -1,8 +1,8 @@
 // Host page photo panel: every photo of the event in shooting order, a large view that zooms
 // to actual pixels for checking focus, delete, and the session controls a photographer needs
-// while shooting (start the next session, go back to an earlier one), and "Enhance": an AI-retouched
-// version of the photo on screen. Guests get it as soon as it is ready; the host can compare it
-// with the original and go back.
+// while shooting (start the next session, go back to an earlier one), and "Enhance": the photo on
+// screen developed in Capture One with the event's look, or every new photo with "Auto" on. Guests
+// get it as soon as it is ready; the host can compare it with the original and go back.
 // Only the Host page uses it.
 import { Component, useCallback, useEffect, useRef, useState } from "react";
 import type {
@@ -14,7 +14,7 @@ import type {
 import { useStore } from "../hooks/useStore";
 import type { Photo } from "../../shared/types";
 
-// The AI-retouched version of a photo, if the host asked for one (server/ai/enhance.ts)
+// The enhanced version of a photo, if there is one (server/enhance/enhance.ts)
 interface EnhanceInfo {
   status: "processing" | "ready" | "applied" | "error";
   fullUrl: string | null; // the enhanced version
@@ -125,7 +125,9 @@ export function HostPhotos({ onPreview }: Props) {
   const [view, setView] = useState<View>(FIT);
   const [stage, setStage] = useState({ w: 0, h: 0 });
   const [loadedUrls, setLoadedUrls] = useState<Record<string, true>>({}); // full-size images that have arrived
-  const [enhanceOk, setEnhanceOk] = useState<{ available: boolean; reason: string | null }>({ available: true, reason: null });
+  // available: Capture One can take a photo right now. auto: every new photo is enhanced as it comes in.
+  const [enhanceOk, setEnhanceOk] = useState<{ available: boolean; reason: string | null; auto?: boolean }>({ available: true, reason: null });
+  const [autoBusy, setAutoBusy] = useState(false);
   const [enhanceBusy, setEnhanceBusy] = useState(false);
   const [showBefore, setShowBefore] = useState(false); // comparing: the photo as shot instead of the enhanced one
   const [, setTick] = useState(0);
@@ -180,7 +182,7 @@ export function HostPhotos({ onPreview }: Props) {
       const data = (await res.json()) as {
         total: number;
         photos: LatestPhoto[];
-        enhance?: { available: boolean; reason: string | null };
+        enhance?: { available: boolean; reason: string | null; auto?: boolean };
       };
       // A list fetched just before a delete can still carry the deleted photo
       const list = data.photos.filter((p) => !deleted.current.has(p.id)).reverse();
@@ -191,7 +193,7 @@ export function HostPhotos({ onPreview }: Props) {
       }
       if (data.enhance) {
         const e = data.enhance;
-        setEnhanceOk((was) => (was.available === e.available && was.reason === e.reason ? was : e));
+        setEnhanceOk((was) => (was.available === e.available && was.reason === e.reason && !!was.auto === !!e.auto ? was : e));
       }
       // An enhanced version finished while the host was looking at something else
       const seen = new Map<string, string>();
@@ -558,7 +560,7 @@ export function HostPhotos({ onPreview }: Props) {
       }
       if (action === "start") {
         setShowBefore(false);
-        flash("Enhancing this photo. Guests get it as soon as it is ready, in about half a minute.");
+        flash("Enhancing this photo in Capture One. Guests get it as soon as it is ready, in a few seconds.");
       } else if (action === "apply") {
         setShowBefore(false);
         flash("Guests now get the enhanced version of this photo.");
@@ -570,6 +572,35 @@ export function HostPhotos({ onPreview }: Props) {
       setError(err instanceof Error ? err.message : "That did not work");
     } finally {
       setEnhanceBusy(false);
+    }
+  };
+
+  // "Auto": every new photo is enhanced as it comes in. Photos already taken are left as they are.
+  const toggleAuto = async () => {
+    if (autoBusy) return;
+    setAutoBusy(true);
+    setError(null);
+    try {
+      const want = !enhanceOk.auto;
+      const res = await fetch("/api/settings/enhance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto: want }),
+      });
+      if (!res.ok) throw new Error(`That did not work (${res.status})`);
+      const now = (await res.json()) as { auto: boolean; available: boolean; reason: string | null };
+      setEnhanceOk({ available: now.available, reason: now.reason, auto: now.auto });
+      flash(
+        !now.auto
+          ? "Auto-enhance is off. New photos go to guests as shot unless you press Enhance."
+          : now.available
+            ? "Auto-enhance is on. Every new photo is enhanced in Capture One as it comes in."
+            : `Auto-enhance is on, but it cannot run yet: ${now.reason ?? "Capture One is not ready"}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That did not work");
+    } finally {
+      setAutoBusy(false);
     }
   };
 
@@ -753,10 +784,26 @@ export function HostPhotos({ onPreview }: Props) {
               ? enhanceOk.reason ?? "Enhance is not available right now"
               : hasAfter
                 ? "This photo already has an enhanced version: use the buttons under the photo"
-                : "Make an AI-retouched version of this photo (E). Guests get it as soon as it is ready; you can compare and revert."
+                : "Develop this photo in Capture One with the event's look (E). Guests get it as soon as it is ready; you can compare and revert."
           }
         >
           {enhancing ? "Enhancing…" : "✦ Enhance"}
+        </button>
+        <button
+          tabIndex={-1}
+          onMouseDown={noFocus}
+          onClick={toggleAuto}
+          disabled={autoBusy}
+          style={{ ...styles.btn, ...(enhanceOk.auto ? (enhanceOk.available ? styles.btnAutoOn : styles.btnAutoWaiting) : {}) }}
+          title={
+            !enhanceOk.auto
+              ? "Enhance every new photo in Capture One as it comes in"
+              : enhanceOk.available
+                ? "Every new photo is enhanced in Capture One as it comes in. Click to switch it off."
+                : `Auto-enhance is on but cannot run: ${enhanceOk.reason ?? "Capture One is not ready"}. New photos go out as shot.`
+          }
+        >
+          {!enhanceOk.auto ? "Auto off" : enhanceOk.available ? "Auto on" : "Auto waiting"}
         </button>
         <button
           tabIndex={-1}
@@ -846,7 +893,7 @@ export function HostPhotos({ onPreview }: Props) {
           {enh.status === "processing" && (
             <>
               <span style={styles.enhText}>
-                Enhancing this photo… {elapsed}s <span style={styles.enhDim}>usually about half a minute. Guests get it as soon as it is ready.</span>
+                Enhancing this photo… {elapsed}s <span style={styles.enhDim}>usually a few seconds. Guests get it as soon as it is ready.</span>
               </span>
               <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "discard")} disabled={enhanceBusy} style={styles.btn}>
                 Cancel
@@ -900,7 +947,7 @@ export function HostPhotos({ onPreview }: Props) {
                 onClick={() => enhanceAction(current, "start")}
                 disabled={enhanceBusy || !enhanceOk.available}
                 style={styles.btn}
-                title="Draw a new enhanced version. Guests get the original until it is ready."
+                title="Make it again from the photo as it looks in Capture One now. Guests get the original until it is ready."
               >
                 Try again
               </button>
@@ -1040,6 +1087,8 @@ const styles: Record<string, CSSProperties> = {
   btnConfirm: { color: "#fff", background: "#B83232", borderColor: "#B83232" },
   btnReactivate: { color: "#F3B562", borderColor: "rgba(243, 181, 98, 0.5)", padding: "4px 10px" },
   btnEnhance: { color: "#C9B8FF", borderColor: "rgba(201, 184, 255, 0.45)" },
+  btnAutoOn: { color: "#1B1630", background: "#C9B8FF", borderColor: "#C9B8FF" },
+  btnAutoWaiting: { color: "#FFD27A", borderColor: "rgba(255, 210, 122, 0.6)" },
   btnUse: { color: "#06140f", background: "#2dd4a8", borderColor: "#2dd4a8", fontWeight: 600 },
   enhRow: {
     display: "flex",

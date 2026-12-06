@@ -6,6 +6,7 @@ import { db } from "../db.js";
 import { broadcast } from "../ws/index.js";
 import { ensureActiveSession } from "../routes/sessions.js";
 import { indexPhoto } from "../faces/index.js";
+import { autoEnhanceOn, requestEnhance } from "../enhance/enhance.js";
 import path from "path";
 import type { Photo } from "../../shared/types.js";
 
@@ -105,6 +106,13 @@ export function enqueuePhoto(filePath: string) {
       };
 
       broadcast(sessionId, { type: "photo_added", photo });
+
+      // Host switch "Auto": every new photo is developed in Capture One. Guests see it as shot
+      // until the enhanced version is ready, and delivery waits for it.
+      if (autoEnhanceOn()) {
+        const asked = requestEnhance(photoId, "auto");
+        if (!asked.ok) console.log(`[enhance] ${filename} stays as shot: ${asked.error}`);
+      }
 
       // Face index for "Want these too?" — runs after the photo is already usable
       try {

@@ -1,5 +1,6 @@
-// Host page "Enhance": ask for an AI-retouched version of one photo (guests get it as soon as it
-// is drawn), go back to the original, use it again, or throw it away. See ai/enhance.ts.
+// Host page "Enhance": ask for a version of one photo developed in Capture One (guests get it as
+// soon as it is ready), go back to the original, use it again, or throw it away; and the switch
+// that does it for every new photo. See enhance/enhance.ts.
 import type { FastifyInstance } from "fastify";
 import { db } from "../db.js";
 import { broadcast } from "../ws/index.js";
@@ -13,7 +14,7 @@ import {
   onPhotoChanged,
   enhanceSettings,
   updateEnhanceSettings,
-} from "../ai/enhance.js";
+} from "../enhance/enhance.js";
 
 const getPhoto = db.prepare("SELECT * FROM photos WHERE id = ?");
 
@@ -31,14 +32,12 @@ export async function enhanceRoutes(app: FastifyInstance) {
 
   app.get("/api/enhance/status", async () => enhanceAvailability());
 
-  // Host settings: { auto, dailyLimit }. "auto" says every new photo is being enhanced, so a
-  // guest's delivery waits for photos not asked for yet; dailyLimit is the day's ceiling.
+  // Host settings: { auto, skin }. "auto": every new photo is enhanced as it comes in.
+  // "skin": how much skin retouch the look carries: off, even, light or moderate.
   app.get("/api/settings/enhance", async () => enhanceSettings());
-  app.post<{ Body: { auto?: boolean; dailyLimit?: number; mode?: "colour" | "full"; blur?: boolean } }>("/api/settings/enhance", async (req) =>
-    updateEnhanceSettings(req.body ?? {})
-  );
+  app.post<{ Body: { auto?: boolean; skin?: string } }>("/api/settings/enhance", async (req) => updateEnhanceSettings(req.body ?? {}));
 
-  // Start drawing. Returns at once; guests get the result when it is drawn, and the Host page
+  // Start developing. Returns at once; guests get the result when it is ready, and the Host page
   // sees it in /api/photos/latest.
   app.post<P>("/api/photos/:photoId/enhance", async (req, reply) => {
     const result = requestEnhance(req.params.photoId);

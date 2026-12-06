@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<SL Engine="1300">
+	<E K="Name" V="SR 3 Skin moderate" />
+	<E K="RetouchingBlemishRemovalAmount" V="35" />
+	<E K="RetouchingDarkCirclesReductionAmount" V="25" />
+	<E K="RetouchingIncludeNeckInBlemishRemoval" V="1" />
+	<E K="RetouchingIncludeNeckInSkinEvening" V="1" />
+	<E K="RetouchingOpacity" V="100" />
+	<E K="RetouchingSkinEveningAmount" V="35" />
+	<E K="RetouchingSkinEveningTexture" V="0" />
+	<E K="StyleSource" V="Styles" />
+	<E K="UUID" V="34F88403-16E3-4603-AE0C-CFDB6A022705" />
+</SL>

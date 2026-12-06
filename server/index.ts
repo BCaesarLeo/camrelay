@@ -17,7 +17,7 @@ import { eventRoutes, getActiveEvent } from "./routes/events.js";
 import { contactRoutes } from "./routes/contacts.js";
 import { cardRoutes } from "./routes/cards.js";
 import { enhanceRoutes } from "./routes/enhance.js";
-import { failOrphanedEnhancements } from "./ai/enhance.js";
+import { failOrphanedEnhancements } from "./enhance/enhance.js";
 import { getLanIp, lanAddresses } from "./lanIp.js";
 import { suggestionRoutes, selectScreen } from "./routes/suggestions.js";
 import { startFaceService, suggestionsEnabled, faceServiceConfigured } from "./faces/index.js";

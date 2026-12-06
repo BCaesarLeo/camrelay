@@ -147,9 +147,9 @@ db.exec(
   "CREATE TABLE IF NOT EXISTS ignored_files (stem TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
 );
 
-// Host "Enhance": an AI-retouched version of one photo (see ai/enhance.ts). At most one row per
-// photo. While status is 'applied' the photo row points at the enhanced files and orig_* keeps
-// the photo's own copies, so the host can always go back.
+// Host "Enhance": a version of one photo developed in Capture One (see enhance/enhance.ts). At most
+// one row per photo. While status is 'applied' the photo row points at the enhanced files and
+// orig_* keeps the photo's own copies, so the host can always go back.
 db.exec(`
   CREATE TABLE IF NOT EXISTS enhancements (
     id TEXT PRIMARY KEY,
