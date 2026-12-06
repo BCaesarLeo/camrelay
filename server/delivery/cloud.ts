@@ -5,6 +5,7 @@ import sharp from "sharp";
 import { db } from "../db.js";
 import { config } from "../config.js";
 import { isOnline } from "./index.js";
+import { enhancementsOnTheWay } from "../ai/enhance.js";
 import fs from "fs";
 import path from "path";
 
@@ -135,6 +136,24 @@ async function processContact(contact: any) {
     p.status === "processing" &&
     !(p.kind === "card" && Date.now() - sqliteTimeMs(p.created_at) > CARD_WAIT_MS);
   if (photos.some(stillBusy)) return;
+
+  // A photo whose enhanced version is still being drawn is waited for, so the guest gets the
+  // enhanced one and never a mix of enhanced and as-shot because they submitted quickly. Not for
+  // long: after ENHANCE_WAIT_MS they get whatever is ready, and a photo whose enhancement failed
+  // or is late goes out as shot.
+  const ENHANCE_WAIT_MS = 5 * 60_000;
+  let enhancedOnTheWay = false;
+  try {
+    enhancedOnTheWay =
+      Date.now() - sqliteTimeMs(contact.created_at) < ENHANCE_WAIT_MS && enhancementsOnTheWay(photoIds);
+  } catch (err) {
+    // This check must never be the reason a guest gets nothing: send as before
+    console.error("[cloud] Could not check for enhanced photos, sending without waiting:", err);
+  }
+  if (enhancedOnTheWay) {
+    console.log(`[cloud] ${contact.name}: waiting for enhanced photos before sending`);
+    return;
+  }
 
   // A photo that never converted is left out rather than blocking the rest.
   // An AI card that failed or is taking too long goes the same way, except the guest is told

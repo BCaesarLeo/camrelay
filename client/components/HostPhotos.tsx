@@ -1,6 +1,9 @@
 // Host page photo panel: every photo of the event in shooting order, a large view that zooms
 // to actual pixels for checking focus, delete, and the session controls a photographer needs
-// while shooting (start the next session, go back to an earlier one). Only the Host page uses it.
+// while shooting (start the next session, go back to an earlier one), and "Enhance": an AI-retouched
+// version of the photo on screen. Guests get it as soon as it is ready; the host can compare it
+// with the original and go back.
+// Only the Host page uses it.
 import { Component, useCallback, useEffect, useRef, useState } from "react";
 import type {
   CSSProperties,
@@ -11,11 +14,24 @@ import type {
 import { useStore } from "../hooks/useStore";
 import type { Photo } from "../../shared/types";
 
+// The AI-retouched version of a photo, if the host asked for one (server/ai/enhance.ts)
+interface EnhanceInfo {
+  status: "processing" | "ready" | "applied" | "error";
+  fullUrl: string | null; // the enhanced version
+  thumbUrl: string | null;
+  originalFullUrl: string | null; // the photo as shot, while guests are getting the enhanced one
+  error: string | null;
+  startedAt: string;
+}
+
 interface LatestPhoto extends Photo {
   sessionNumber: number;
   sessionColor: string;
   fileSize: number | null;
+  enhance?: EnhanceInfo | null;
 }
+
+type EnhanceAction = "start" | "apply" | "revert" | "discard";
 
 // scale 1 = the whole photo fitted in the panel; x/y = pan in screen pixels
 interface View {
@@ -41,6 +57,12 @@ const STRIP_PAD = 16;
 const OVERSCAN = 6;
 
 const pad = (n: number) => String(n).padStart(2, "0");
+
+// What the list looks like, so an unchanged poll does not re-render 1,000 thumbnails
+const sigOf = (list: LatestPhoto[]) =>
+  list.map((p) => `${p.id}:${p.sessionId}:${p.fullUrl}:${p.enhance?.status ?? ""}`).join(",");
+
+const utc = (stamp: string) => new Date(stamp.includes("T") ? stamp : stamp.replace(" ", "T") + "Z").getTime();
 
 export function useWideLayout(minWidth = 1100): boolean {
   const query = `(min-width: ${minWidth}px)`;
@@ -102,7 +124,11 @@ export function HostPhotos({ onPreview }: Props) {
   const [follow, setFollow] = useState(true); // jump to each new photo as it arrives
   const [view, setView] = useState<View>(FIT);
   const [stage, setStage] = useState({ w: 0, h: 0 });
-  const [fullLoadedId, setFullLoadedId] = useState<string | null>(null);
+  const [loadedUrls, setLoadedUrls] = useState<Record<string, true>>({}); // full-size images that have arrived
+  const [enhanceOk, setEnhanceOk] = useState<{ available: boolean; reason: string | null }>({ available: true, reason: null });
+  const [enhanceBusy, setEnhanceBusy] = useState(false);
+  const [showBefore, setShowBefore] = useState(false); // comparing: the photo as shot instead of the enhanced one
+  const [, setTick] = useState(0);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sessionBusy, setSessionBusy] = useState(false);
@@ -122,6 +148,7 @@ export function HostPhotos({ onPreview }: Props) {
   const userPick = useRef(false);
   const noteTimer = useRef<number | undefined>(undefined);
   const lastActive = useRef<string | null | undefined>(undefined);
+  const enhanceSeen = useRef(new Map<string, string>());
 
   const followRef = useRef(follow);
   followRef.current = follow;
@@ -141,6 +168,8 @@ export function HostPhotos({ onPreview }: Props) {
     noteTimer.current = window.setTimeout(() => setNote(null), NOTE_MS);
   };
   useEffect(() => () => window.clearTimeout(noteTimer.current), []);
+  const flashRef = useRef(flash);
+  flashRef.current = flash;
 
   // ---- data ------------------------------------------------------------------------------------
 
@@ -148,14 +177,33 @@ export function HostPhotos({ onPreview }: Props) {
     try {
       const res = await fetch(`/api/photos/latest?limit=${LIMIT}`);
       if (!res.ok) return;
-      const data = (await res.json()) as { total: number; photos: LatestPhoto[] };
+      const data = (await res.json()) as {
+        total: number;
+        photos: LatestPhoto[];
+        enhance?: { available: boolean; reason: string | null };
+      };
       // A list fetched just before a delete can still carry the deleted photo
       const list = data.photos.filter((p) => !deleted.current.has(p.id)).reverse();
-      const sig = list.map((p) => `${p.id}:${p.sessionId}`).join(",");
+      const sig = sigOf(list);
       if (sig !== listSig.current) {
         listSig.current = sig;
         setPhotos(list);
       }
+      if (data.enhance) {
+        const e = data.enhance;
+        setEnhanceOk((was) => (was.available === e.available && was.reason === e.reason ? was : e));
+      }
+      // An enhanced version finished while the host was looking at something else
+      const seen = new Map<string, string>();
+      for (const p of list) {
+        if (!p.enhance) continue;
+        seen.set(p.id, p.enhance.status);
+        if (enhanceSeen.current.get(p.id) !== "processing") continue;
+        if (p.enhance.status === "applied") flashRef.current(`Session ${pad(p.sessionNumber)}: enhanced. Guests now get the enhanced version.`);
+        if (p.enhance.status === "ready") flashRef.current(`Session ${pad(p.sessionNumber)}: the enhanced version is ready but not in use.`);
+        if (p.enhance.status === "error") flashRef.current(`Session ${pad(p.sessionNumber)}: enhance failed.`);
+      }
+      enhanceSeen.current = seen;
       setTotal(Math.max(list.length, data.total - (data.photos.length - list.length)));
       setLoaded(true);
       const newest = list[list.length - 1]?.id ?? null;
@@ -257,6 +305,7 @@ export function HostPhotos({ onPreview }: Props) {
     lastDims.current = dims;
     setConfirming(false);
     setError(null);
+    setShowBefore(false);
   }, [currentId]);
 
   // Trackpad: pinch zooms, two-finger scroll pans when zoomed in. Needs a non-passive listener.
@@ -457,7 +506,7 @@ export function HostPhotos({ onPreview }: Props) {
       deleted.current.add(target.id);
       const rest = photos.filter((p) => p.id !== target.id);
       const next = rest[Math.min(index, rest.length - 1)] ?? null; // the one after it, else the newest left
-      listSig.current = rest.map((p) => `${p.id}:${p.sessionId}`).join(",");
+      listSig.current = sigOf(rest);
       setPhotos(rest);
       setTotal((t) => Math.max(rest.length, t - 1));
       setCurrentId(next?.id ?? null);
@@ -468,6 +517,59 @@ export function HostPhotos({ onPreview }: Props) {
       setError(err instanceof Error ? err.message : "Could not delete");
     } finally {
       setBusy(false);
+    }
+  };
+
+  // ---- enhance --------------------------------------------------------------------------------
+  // Guests get the enhanced version as soon as it is ready; "Revert to original" takes it back.
+
+  const enh = current?.enhance ?? null;
+  const hasAfter = !!enh && (enh.status === "ready" || enh.status === "applied") && !!enh.fullUrl;
+  // While guests are getting the enhanced version, the photo's own URL *is* the enhanced one
+  const beforeUrl = !current ? null : enh?.status === "applied" ? enh.originalFullUrl : current.fullUrl;
+  const afterUrl = !current || !enh || !hasAfter ? null : enh.status === "applied" ? current.fullUrl : enh.fullUrl;
+  const shownUrl = afterUrl && !showBefore ? afterUrl : beforeUrl;
+  const canEnhance =
+    !!current && current.kind !== "card" && !enhanceBusy && enhanceOk.available && (!enh || enh.status === "error");
+  const enhancing = enh?.status === "processing";
+  const elapsed = enh && enhancing ? Math.max(0, Math.round((Date.now() - utc(enh.startedAt)) / 1000)) : 0;
+
+  useEffect(() => {
+    if (!enhancing) return;
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [enhancing, currentId]);
+
+  const enhanceAction = async (photo: LatestPhoto, action: EnhanceAction) => {
+    if (enhanceBusy) return;
+    setEnhanceBusy(true);
+    setError(null);
+    try {
+      const base = `/api/photos/${encodeURIComponent(photo.id)}/enhance`;
+      const res =
+        action === "start"
+          ? await fetch(base, { method: "POST" })
+          : action === "discard"
+            ? await fetch(base, { method: "DELETE" })
+            : await fetch(`${base}/${action}`, { method: "POST" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || `That did not work (${res.status})`);
+      }
+      if (action === "start") {
+        setShowBefore(false);
+        flash("Enhancing this photo. Guests get it as soon as it is ready, in about half a minute.");
+      } else if (action === "apply") {
+        setShowBefore(false);
+        flash("Guests now get the enhanced version of this photo.");
+      } else if (action === "revert") {
+        flash("Back to the original. The enhanced version is kept in case you want it.");
+      }
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That did not work");
+    } finally {
+      setEnhanceBusy(false);
     }
   };
 
@@ -497,7 +599,20 @@ export function HostPhotos({ onPreview }: Props) {
         if (confirming) {
           e.preventDefault();
           doDelete();
+        } else if (current && enh?.status === "ready") {
+          e.preventDefault();
+          enhanceAction(current, "apply");
         }
+        break;
+      case "e":
+      case "E":
+        e.preventDefault();
+        if (current && canEnhance) enhanceAction(current, "start");
+        break;
+      case "b":
+      case "B":
+        e.preventDefault();
+        if (hasAfter) setShowBefore((v) => !v);
         break;
       case "Escape":
         e.preventDefault();
@@ -523,7 +638,8 @@ export function HostPhotos({ onPreview }: Props) {
 
   const zoomed = view.scale > 1.001;
   const percent = fit > 0 ? Math.round(view.scale * fit * dpr * 100) : 0;
-  const fullReady = !!current && fullLoadedId === current.id;
+  const fullReady = !!shownUrl && !!loadedUrls[shownUrl];
+  const markLoaded = (url: string) => setLoadedUrls((m) => (m[url] ? m : { ...m, [url]: true }));
 
   const from = Math.max(0, win.first - OVERSCAN);
   const to = Math.min(photos.length - 1, win.first + win.count + OVERSCAN);
@@ -558,6 +674,16 @@ export function HostPhotos({ onPreview }: Props) {
           {pad(p.sessionNumber)}
         </span>
         {p.sessionId === activeId && <span style={styles.thumbLive} />}
+        {p.enhance && (
+          <span
+            style={{
+              ...styles.thumbEnh,
+              ...(p.enhance.status === "applied" ? styles.thumbEnhOn : p.enhance.status === "error" ? styles.thumbEnhErr : {}),
+            }}
+          >
+            {p.enhance.status === "processing" ? "✦ …" : p.enhance.status === "ready" ? "✦ not used" : p.enhance.status === "applied" ? "✦" : "✦ failed"}
+          </span>
+        )}
       </button>
     );
   }
@@ -619,6 +745,22 @@ export function HostPhotos({ onPreview }: Props) {
         <button
           tabIndex={-1}
           onMouseDown={noFocus}
+          onClick={() => current && canEnhance && enhanceAction(current, "start")}
+          disabled={!canEnhance}
+          style={{ ...styles.btn, ...styles.btnEnhance, opacity: canEnhance || enhancing ? 1 : 0.4 }}
+          title={
+            !enhanceOk.available
+              ? enhanceOk.reason ?? "Enhance is not available right now"
+              : hasAfter
+                ? "This photo already has an enhanced version: use the buttons under the photo"
+                : "Make an AI-retouched version of this photo (E). Guests get it as soon as it is ready; you can compare and revert."
+          }
+        >
+          {enhancing ? "Enhancing…" : "✦ Enhance"}
+        </button>
+        <button
+          tabIndex={-1}
+          onMouseDown={noFocus}
           onClick={() => current && !busy && setConfirming(true)}
           disabled={!current || busy}
           style={{ ...styles.btn, ...styles.btnDelete, opacity: current ? 1 : 0.4 }}
@@ -655,14 +797,25 @@ export function HostPhotos({ onPreview }: Props) {
             }}
           >
             {current.thumbnailUrl && <img src={current.thumbnailUrl} alt="" draggable={false} style={styles.layer} />}
-            {current.fullUrl && (
+            {beforeUrl && (
               <img
-                key={current.id}
-                src={current.fullUrl}
+                key={beforeUrl}
+                src={beforeUrl}
                 alt={current.originalFilename}
                 draggable={false}
-                onLoad={() => setFullLoadedId(current.id)}
-                style={{ ...styles.layer, opacity: fullLoadedId === current.id ? 1 : 0 }}
+                onLoad={() => markLoaded(beforeUrl)}
+                style={{ ...styles.layer, opacity: loadedUrls[beforeUrl] ? 1 : 0 }}
+              />
+            )}
+            {afterUrl && (
+              // On top of the original and switched without a fade, so before/after flips in place
+              <img
+                key={afterUrl}
+                src={afterUrl}
+                alt="Enhanced version"
+                draggable={false}
+                onLoad={() => markLoaded(afterUrl)}
+                style={{ ...styles.layer, transition: "none", opacity: loadedUrls[afterUrl] && !showBefore ? 1 : 0 }}
               />
             )}
           </div>
@@ -679,8 +832,95 @@ export function HostPhotos({ onPreview }: Props) {
             {!fullReady ? "loading full size…" : ""}
           </div>
         )}
+        {current && afterUrl && (
+          <div style={{ ...styles.sideBadge, ...(showBefore ? {} : styles.sideBadgeAfter) }}>
+            {showBefore ? "Before: as shot" : "After: enhanced"}
+          </div>
+        )}
         {note && <div style={styles.note}>{note}</div>}
       </div>
+
+      {current && enh && (
+        <div style={{ ...styles.enhRow, ...(enh.status === "error" ? styles.enhRowError : {}) }}>
+          <span style={styles.enhMark}>✦</span>
+          {enh.status === "processing" && (
+            <>
+              <span style={styles.enhText}>
+                Enhancing this photo… {elapsed}s <span style={styles.enhDim}>usually about half a minute. Guests get it as soon as it is ready.</span>
+              </span>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "discard")} disabled={enhanceBusy} style={styles.btn}>
+                Cancel
+              </button>
+            </>
+          )}
+          {enh.status === "ready" && (
+            <>
+              <span style={styles.enhText}>
+                Guests get the original. <span style={styles.enhDim}>The enhanced version is kept in case you want it.</span>
+              </span>
+            </>
+          )}
+          {enh.status === "applied" && <span style={styles.enhText}>Guests get the enhanced version of this photo.</span>}
+          {enh.status === "error" && <span style={styles.enhText}>Enhance failed: {enh.error || "no reason given"}</span>}
+          {hasAfter && (
+            <span style={styles.seg} title="Switch between the photo as shot and the enhanced version (B)">
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => setShowBefore(true)} style={{ ...styles.segBtn, ...(showBefore ? styles.segOn : {}) }}>
+                Before
+              </button>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => setShowBefore(false)} style={{ ...styles.segBtn, ...(showBefore ? {} : styles.segOn) }}>
+                After
+              </button>
+            </span>
+          )}
+          {enh.status === "ready" && (
+            <>
+              <button
+                tabIndex={-1}
+                onMouseDown={noFocus}
+                onClick={() => enhanceAction(current, "apply")}
+                disabled={enhanceBusy}
+                style={{ ...styles.btn, ...styles.btnUse }}
+                title="Guests get the enhanced version from now on (Enter). You can revert."
+              >
+                Use enhanced
+              </button>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "start")} disabled={enhanceBusy || !enhanceOk.available} style={styles.btn}>
+                Try again
+              </button>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "discard")} disabled={enhanceBusy} style={styles.btn}>
+                Discard
+              </button>
+            </>
+          )}
+          {enh.status === "applied" && (
+            <>
+              <button
+                tabIndex={-1}
+                onMouseDown={noFocus}
+                onClick={() => enhanceAction(current, "start")}
+                disabled={enhanceBusy || !enhanceOk.available}
+                style={styles.btn}
+                title="Draw a new enhanced version. Guests get the original until it is ready."
+              >
+                Try again
+              </button>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "revert")} disabled={enhanceBusy} style={styles.btn}>
+                Revert to original
+              </button>
+            </>
+          )}
+          {enh.status === "error" && (
+            <>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "start")} disabled={enhanceBusy || !enhanceOk.available} style={styles.btn}>
+                Try again
+              </button>
+              <button tabIndex={-1} onMouseDown={noFocus} onClick={() => enhanceAction(current, "discard")} disabled={enhanceBusy} style={styles.btn}>
+                Dismiss
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {confirming && current ? (
         <div style={styles.confirm}>
@@ -740,7 +980,7 @@ export function HostPhotos({ onPreview }: Props) {
 
       <div style={{ ...styles.hint, color: focused ? "#666" : "#3a3a3a" }}>
         Click the photo to zoom to 100% · pinch to zoom, drag to move · ← → photo before / after · Shift ← → session
-        before / after · N new session · Delete removes it from the kiosk
+        before / after · N new session · E enhance, B before / after · Delete removes it from the kiosk
         {focused ? "" : " · click here to use the keys"}
       </div>
     </div>
@@ -799,6 +1039,50 @@ const styles: Record<string, CSSProperties> = {
   btnDelete: { color: "#F06060", borderColor: "rgba(240, 96, 96, 0.35)" },
   btnConfirm: { color: "#fff", background: "#B83232", borderColor: "#B83232" },
   btnReactivate: { color: "#F3B562", borderColor: "rgba(243, 181, 98, 0.5)", padding: "4px 10px" },
+  btnEnhance: { color: "#C9B8FF", borderColor: "rgba(201, 184, 255, 0.45)" },
+  btnUse: { color: "#06140f", background: "#2dd4a8", borderColor: "#2dd4a8", fontWeight: 600 },
+  enhRow: {
+    display: "flex",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    rowGap: 6,
+    padding: "7px 16px",
+    minHeight: 42,
+    background: "#141022",
+    borderTop: "1px solid #2a2440",
+    flexShrink: 0,
+  },
+  enhRowError: { background: "#1a0c0c", borderTopColor: "#3a1c1c" },
+  enhMark: { color: "#C9B8FF", fontSize: 14 },
+  enhText: { flex: 1, minWidth: 180, fontSize: 13, color: "#e4defa", fontWeight: 300 },
+  enhDim: { color: "#8d86a8" },
+  seg: { display: "inline-flex", border: "1px solid #3a3358" },
+  segBtn: {
+    fontSize: 11,
+    letterSpacing: "0.08em",
+    textTransform: "uppercase",
+    color: "#9a93b5",
+    background: "transparent",
+    border: "none",
+    padding: "6px 12px",
+    fontFamily: "inherit",
+    cursor: "pointer",
+  },
+  segOn: { color: "#141022", background: "#C9B8FF", fontWeight: 600 },
+  sideBadge: {
+    position: "absolute",
+    left: 10,
+    bottom: 10,
+    fontSize: 11,
+    letterSpacing: "0.08em",
+    textTransform: "uppercase",
+    color: "#ddd",
+    background: "rgba(0, 0, 0, 0.7)",
+    padding: "4px 8px",
+    pointerEvents: "none",
+  },
+  sideBadgeAfter: { color: "#141022", background: "rgba(201, 184, 255, 0.92)", fontWeight: 600 },
   liveNow: {
     display: "flex",
     alignItems: "center",
@@ -930,6 +1214,18 @@ const styles: Record<string, CSSProperties> = {
     background: "#2dd4a8",
     boxShadow: "0 0 0 2px rgba(0, 0, 0, 0.55)",
   },
+  thumbEnh: {
+    position: "absolute",
+    left: 4,
+    bottom: 4,
+    fontSize: 9,
+    letterSpacing: "0.04em",
+    color: "#141022",
+    background: "rgba(201, 184, 255, 0.92)",
+    padding: "1px 4px",
+  },
+  thumbEnhOn: { background: "#2dd4a8", color: "#06140f", fontWeight: 700 },
+  thumbEnhErr: { background: "#B83232", color: "#fff" },
   hint: { padding: "0 16px 12px", fontSize: 11, fontWeight: 300, flexShrink: 0 },
   crashed: { padding: 24, fontSize: 13, color: "#a05050", fontWeight: 300, lineHeight: 1.5 },
 };

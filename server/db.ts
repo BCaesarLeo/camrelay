@@ -147,6 +147,31 @@ db.exec(
   "CREATE TABLE IF NOT EXISTS ignored_files (stem TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
 );
 
+// Host "Enhance": an AI-retouched version of one photo (see ai/enhance.ts). At most one row per
+// photo. While status is 'applied' the photo row points at the enhanced files and orig_* keeps
+// the photo's own copies, so the host can always go back.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS enhancements (
+    id TEXT PRIMARY KEY,
+    photo_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    full_path TEXT,
+    thumb_path TEXT,
+    width INTEGER,
+    height INTEGER,
+    file_size INTEGER,
+    orig_full_path TEXT,
+    orig_thumb_path TEXT,
+    orig_width INTEGER,
+    orig_height INTEGER,
+    orig_file_size INTEGER,
+    error_message TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_enhancements_photo ON enhancements(photo_id);
+`);
+
 const contactColumns = db.prepare("PRAGMA table_info(contacts)").all() as { name: string }[];
 for (const [name, type] of [
   ["attempts", "INTEGER NOT NULL DEFAULT 0"],

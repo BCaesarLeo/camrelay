@@ -10,6 +10,7 @@ import {
   getSessionById,
 } from "./sessions.js";
 import { getActiveEventId } from "./events.js";
+import { enhancementsOfEvent, enhanceAvailability, forgetEnhancementsOf } from "../ai/enhance.js";
 import type { Photo } from "../../shared/types.js";
 
 const getPhotos = db.prepare(`
@@ -102,17 +103,20 @@ export async function photoRoutes(app: FastifyInstance) {
   // Host page: the newest photos of the active event, newest first, for the live photo panel
   app.get<{ Querystring: { limit?: string } }>("/api/photos/latest", async (req) => {
     const eventId = getActiveEventId();
-    if (!eventId) return { total: 0, photos: [] };
+    if (!eventId) return { total: 0, photos: [], enhance: enhanceAvailability() };
     const limit = Math.min(2000, Math.max(1, Number(req.query?.limit) || 120));
     const rows = getLatestPhotos.all(eventId, limit) as any[];
     const { total } = countEventPhotos.get(eventId) as { total: number };
+    const enhanced = enhancementsOfEvent(eventId);
     return {
       total,
+      enhance: enhanceAvailability(), // can the host ask for an enhanced version right now
       photos: rows.map((row) => ({
         ...rowToPhoto(row),
         sessionNumber: row.session_number,
         sessionColor: row.session_color,
         fileSize: row.file_size,
+        enhance: enhanced.get(row.id) ?? null,
       })),
     };
   });
@@ -127,7 +131,9 @@ export async function photoRoutes(app: FastifyInstance) {
       return reply.status(409).send({ error: "Still being processed — try again in a moment" });
     }
 
+    let enhancedFiles: string[] = [];
     db.transaction(() => {
+      enhancedFiles = forgetEnhancementsOf(row.id);
       deleteFacesOfPhoto.run(row.id);
       deletePhotoRow.run(row.id);
       // A camera frame must not come back when the watcher catches up after a restart
@@ -140,7 +146,7 @@ export async function photoRoutes(app: FastifyInstance) {
 
     // Only ever remove the kiosk's own copies, never anything outside its storage folder
     const storageRoot = path.resolve(config.storagePath) + path.sep;
-    for (const file of [row.full_path, row.thumb_path]) {
+    for (const file of [row.full_path, row.thumb_path, ...enhancedFiles]) {
       if (typeof file !== "string" || !path.resolve(file).startsWith(storageRoot)) continue;
       try {
         fs.unlinkSync(file);
