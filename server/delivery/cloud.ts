@@ -260,21 +260,24 @@ async function processContact(contact: any) {
       const msgSid = process.env.TWILIO_MESSAGING_SERVICE_SID;
       if (!client || !msgSid) throw new Error("Twilio is not configured");
 
-      // Send MMS with MMS-sized photos (max 10 per message, batch if more)
-      for (let batch = 0; batch < mmsUrls.length; batch += 10) {
-        const mediaUrls = mmsUrls.slice(batch, batch + 10);
+      // Send MMS with MMS-sized photos, a few to a message. Twilio takes ten, but on 2026-12-05 texts
+      // with nine or ten photos bounced at some carriers (error 21623) while every text with eight or
+      // fewer arrived, and the same guests got them at five to a message.
+      const PER_TEXT = 5;
+      for (let batch = 0; batch < mmsUrls.length; batch += PER_TEXT) {
+        const mediaUrls = mmsUrls.slice(batch, batch + PER_TEXT);
         const isFirst = batch === 0;
 
         await client.messages.create({
           body: isFirst
             ? `${eventName}: Hi ${contact.name}! Here ${count !== 1 ? "are" : "is"} your ${count} photo${count !== 1 ? "s" : ""} from the event.\n\nDownload full-resolution: ${downloadUrl}${cardNote ? `\n\n${cardNote}` : ""}`
-            : `Photos continued (${batch + 1}-${Math.min(batch + 10, mmsUrls.length)} of ${mmsUrls.length})`,
+            : `Photos continued (${batch + 1}-${Math.min(batch + PER_TEXT, mmsUrls.length)} of ${mmsUrls.length})`,
           messagingServiceSid: msgSid,
           to: cleanPhone,
           mediaUrl: mediaUrls,
         });
 
-        if (batch + 10 < mmsUrls.length) {
+        if (batch + PER_TEXT < mmsUrls.length) {
           await new Promise((r) => setTimeout(r, 1000));
         }
       }
