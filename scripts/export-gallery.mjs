@@ -15,10 +15,20 @@
 // --tabs groups sessions by LOCAL start hour: "<label>=<first hour that is NOT in this tab>".
 // --full-host cdn|s3 picks where the gallery's full-size links point (default s3, which allows
 // the in-browser zip download; CloudFront serves the thumbnails).
+// --override <dir> holds retouched photos as <photoId>.jpg: where one exists it is the photo, for
+// the upload and for the thumbnail (the delivered copies themselves are replaced separately).
+// --as-shot: a photo no guest received goes up as shot, even when the kiosk holds an enhanced
+// version of it.
+// --extras <dir> holds additional edits as <photoId>-upscale.jpg (Upscale Edits): each is listed
+// right after its photo as "<filename> · Upscale Edit". The copy in a guest's folder is used when there is
+// one, otherwise the file goes up to the session folder.
+// A thumbnail is made from what the full-size link serves: the override, else the delivered copy
+// in S3 (which can differ from the kiosk's file after a re-send), else the uploaded file.
 import Database from "better-sqlite3";
 import sharp from "sharp";
 import fs from "fs";
-import { S3Client, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
+import path from "path";
+import { S3Client, ListObjectsV2Command, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 
 const BUCKET = "studiorelay-photos";
 const CDN = "https://d2kzchvzabp5a9.cloudfront.net";
@@ -38,6 +48,9 @@ const EVENT_ID = args.event;
 const OUT = args.out;
 const DB_PATH = args.db ?? new URL("../storage/cam.db", import.meta.url).pathname;
 const FULL_BASE = args["full-host"] === "cdn" ? CDN : S3_BASE;
+const OVERRIDE = args.override && args.override !== "true" ? args.override : null;
+const AS_SHOT = args["as-shot"] === "true";
+const EXTRAS = args.extras && args.extras !== "true" ? args.extras : null;
 if (!EVENT_ID || !OUT) {
   console.error("usage: export-gallery.mjs --event <eventId> --out <file.json> [--tabs ...] [--full-host cdn|s3]");
   process.exit(1);
@@ -85,6 +98,20 @@ const sessions = db
 const photosFor = db.prepare(
   "SELECT id, original_filename, full_path, selected, kind FROM photos WHERE session_id = ? AND status = 'ready' ORDER BY created_at, original_filename"
 );
+const receivedFor = db.prepare("SELECT selected_photo_ids FROM contacts WHERE session_id = ? AND selected_photo_ids IS NOT NULL");
+const asShotFor = db.prepare(
+  "SELECT orig_full_path FROM enhancements WHERE photo_id = ? AND status = 'applied' ORDER BY created_at DESC LIMIT 1"
+);
+// The file that stands for a photo the gallery has to supply itself
+function sourceOf(p) {
+  const retouched = OVERRIDE && path.join(OVERRIDE, p.id + ".jpg");
+  if (retouched && fs.existsSync(retouched)) return { file: retouched, from: "override" };
+  if (AS_SHOT) {
+    const shot = asShotFor.get(p.id)?.orig_full_path;
+    if (shot && shot !== p.full_path && fs.existsSync(shot)) return { file: shot, from: "as shot" };
+  }
+  return { file: p.full_path, from: "kiosk" };
+}
 const contactsFor = db.prepare(
   "SELECT name, email, phone, email_sent, sms_sent, local_download FROM contacts WHERE session_id = ? ORDER BY created_at"
 );
@@ -97,15 +124,19 @@ function localHour(utc) {
   return Number(new Date(utc.replace(" ", "T") + "Z").toLocaleString("en-US", { timeZone: TZ, hour: "numeric", hour12: false }));
 }
 
-const uploads = []; // { photo, key }
-const thumbsToMake = []; // { photo, thumbKey }
+const uploads = []; // { photo, key, file }
+const thumbsToMake = []; // { photo, thumbKey, file | key }
+const counts = { override: 0, "as shot": 0, kiosk: 0, delivered: 0 };
 const out = Object.fromEntries(TABS.map((t) => [t.key, { name: t.name, sessions: [] }]));
 let photoTotal = 0;
 
 for (const s of sessions) {
   const all = photosFor.all(s.id);
   if (!all.length) continue;
-  const selected = all.filter((p) => p.selected);
+  // the photos picked on the kiosk, and any other photo a guest of this session received (a second
+  // guest's pick replaces the first one's on the kiosk, but both got their photos)
+  const received = new Set(receivedFor.all(s.id).flatMap((c) => { try { return JSON.parse(c.selected_photo_ids) ?? []; } catch { return []; } }));
+  const selected = all.filter((p) => p.selected || received.has(p.id));
   const chosen = (selected.length ? selected : all).sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === "card" ? 1 : -1; // cards after the photos
     return a.original_filename.localeCompare(b.original_filename);
@@ -118,16 +149,20 @@ for (const s of sessions) {
       console.warn(`  missing local file for ${p.id} (session ${s.session_number}) — skipped`);
       continue;
     }
+    const src = sourceOf(p);
     let key = fullKeyById.get(p.id);
+    const delivered = !!key;
     if (!key) {
       key = `delivery/${EVENT_ID}/session-${num}/${p.id}.jpg`;
       fullKeyById.set(p.id, key);
-      uploads.push({ photo: p, key });
+      uploads.push({ photo: p, key, file: src.file });
     }
+    const showsLocal = !delivered || src.from === "override"; // else the link serves the delivered copy
+    counts[showsLocal ? src.from : "delivered"]++;
     const thumbKey = key.replace(/^delivery\//, "thumbs/");
-    if (!thumbKeys.has(thumbKey)) {
+    if (!thumbKeys.has(thumbKey) || args["thumbs-again"] === "true") {
       thumbKeys.add(thumbKey);
-      thumbsToMake.push({ photo: p, thumbKey });
+      thumbsToMake.push(showsLocal ? { photo: p, thumbKey, file: src.file } : { photo: p, thumbKey, key });
     }
     photos.push({
       id: p.id,
@@ -135,6 +170,22 @@ for (const s of sessions) {
       thumb: `${CDN}/${thumbKey}`,
       full: `${FULL_BASE}/${key}`,
     });
+    const extraFile = EXTRAS && path.join(EXTRAS, p.id + "-upscale.jpg");
+    if (extraFile && fs.existsSync(extraFile)) {
+      let extraKey = fullKeyById.get(p.id + "-upscale");
+      if (!extraKey) {
+        extraKey = `delivery/${EVENT_ID}/session-${num}/${p.id}-upscale.jpg`;
+        fullKeyById.set(p.id + "-upscale", extraKey);
+        uploads.push({ photo: p, key: extraKey, file: extraFile });
+      }
+      const extraThumb = extraKey.replace(/^delivery\//, "thumbs/");
+      if (!thumbKeys.has(extraThumb) || args["thumbs-again"] === "true") {
+        thumbKeys.add(extraThumb);
+        thumbsToMake.push({ photo: p, thumbKey: extraThumb, file: extraFile });
+      }
+      counts.extra = (counts.extra ?? 0) + 1;
+      photos.push({ id: p.id + "-upscale", filename: `${p.original_filename} · Upscale Edit`, thumb: `${CDN}/${extraThumb}`, full: `${FULL_BASE}/${extraKey}` });
+    }
   }
   if (!photos.length) continue;
   photoTotal += photos.length;
@@ -173,18 +224,29 @@ async function pool(items, worker) {
   );
 }
 
+if (args.dry === "true") {
+  console.log(`dry run: would upload ${uploads.length} full-size photos and make ${thumbsToMake.length} thumbnails`);
+  console.log("What each photo in the gallery would show:", JSON.stringify(counts));
+  console.log(Object.values(out).map((t) => `${t.name}: ${t.sessions.length} sessions`).join("; "));
+  process.exit(0);
+}
 console.log(`Uploading ${uploads.length} full-size photos that were never delivered…`);
-await pool(uploads, async ({ photo, key }) => {
-  await s3.send(
-    new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: fs.readFileSync(photo.full_path), ContentType: "image/jpeg" })
-  );
+await pool(uploads, async ({ key, file }) => {
+  await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: fs.readFileSync(file), ContentType: "image/jpeg" }));
 });
 
 console.log(`Making ${thumbsToMake.length} thumbnails…`);
-await pool(thumbsToMake, async ({ photo, thumbKey }) => {
-  const buf = await sharp(photo.full_path).rotate().resize({ width: THUMB_WIDTH }).jpeg({ quality: THUMB_QUALITY }).toBuffer();
+const sizes = {}; // "<width>x<height>" of every picture a thumbnail was made from
+await pool(thumbsToMake, async ({ thumbKey, file, key }) => {
+  const input = file ?? Buffer.from(await (await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }))).Body.transformToByteArray());
+  const meta = await sharp(input).metadata();
+  const size = [meta.width, meta.height].sort((a, b) => b - a).join("x");
+  sizes[size] = (sizes[size] ?? 0) + 1;
+  const buf = await sharp(input).rotate().resize({ width: THUMB_WIDTH }).jpeg({ quality: THUMB_QUALITY }).toBuffer();
   await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: thumbKey, Body: buf, ContentType: "image/jpeg" }));
 });
+console.log("What each photo in the gallery shows:", JSON.stringify(counts));
+if (thumbsToMake.length) console.log("Picture sizes behind the new thumbnails:", JSON.stringify(sizes));
 
 fs.writeFileSync(OUT, JSON.stringify(out));
 const sessionTotal = Object.values(out).reduce((n, t) => n + t.sessions.length, 0);
