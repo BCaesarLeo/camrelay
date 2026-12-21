@@ -16,6 +16,15 @@
 --   wb-flash.txt   the same, for shots whose flash fired
 --   wb-follow.txt  the value in wb.txt follows the room's light through the day (see follow_light.py)
 -- Where a file is missing those shots keep the camera's own white balance.
+-- JPEGs already have the camera's white balance baked in. Optional jpeg.txt is scoped to
+-- one capture folder. Lines: absolute folder, temperature, tint, saturation, highlights, shadows,
+-- and optionally exposure in stops (a seventh line; shots taken in dim room light without lamps).
+-- An eighth line, a face brightness (Lab L, about 60), makes the exposure per photo: jpeg_exposure.py
+-- measures the faces in the camera's file and moves them toward that level (line 7 is then the value
+-- for a photo without faces).
+-- jpeg-groups.tsv (optional) holds one family's values for each of its photos: name without extension,
+-- temperature, tint, exposure, highlights, tab-separated. A photo listed there gets those in place of
+-- the four in jpeg.txt (editing a day family by family: the same values on every photo of a family).
 --
 -- Answers one line: "OK <tab> session <tab> applied|kept <tab> kelvin <tab> exposure", or "NOTFOUND".
 on run argv
@@ -67,6 +76,16 @@ on run argv
 	end try
 	-- whose white balance this development set: "camera" (left as shot), "room" or "flash"
 	set lightKind to "camera"
+
+	-- the look for a camera JPEG, read once (and, with an eighth line in jpeg.txt, its own exposure)
+	set jpegLookNow to missing value
+	if fileName ends with ".jpg" or fileName ends with ".jpeg" then
+		set jpegLookNow to my readJpegLook(lookDir & "/jpeg.txt", srcDir)
+		if jpegLookNow is not missing value then
+			if (count of jpegLookNow) > 6 then set jpegLookNow to my ownExposure(jpegLookNow, kioskDir, srcPath)
+			set jpegLookNow to my groupLook(jpegLookNow, lookDir & "/jpeg-groups.tsv", stem)
+		end if
+	end if
 
 	with timeout of 180 seconds
 		tell application "Capture One"
@@ -131,6 +150,17 @@ on run argv
 					end repeat
 				end repeat
 				set saturation of g to 10
+				if fileName ends with ".jpg" or fileName ends with ".jpeg" then
+					set jpegLook to jpegLookNow
+					if jpegLook is not missing value then
+						set temperature of g to item 1 of jpegLook
+						set tint of g to item 2 of jpegLook
+						set saturation of g to item 3 of jpegLook
+						set highlight adjustment of g to item 4 of jpegLook
+						set shadow recovery of g to item 5 of jpegLook
+						if (count of jpegLook) > 5 then set exposure of g to item 6 of jpegLook
+					end if
+				end if
 				-- White balance, RAW files only. One value for every shot in the same light, in place of the
 				-- camera's (2026-12-06: its auto white balance jumped from about 3,600 K to 4,550 K for one
 				-- family and back, and the grey wall turned yellow in those three frames). Flash is daylight-
@@ -169,6 +199,22 @@ on run argv
 						set crop of theVariant to {fullW / 2, fullH / 2, fullW, fullH}
 					end if
 				end try
+			end if
+			-- A camera JPEG whose folder has a look in jpeg.txt gets those values every time, also when it arrived
+			-- with the Styles already on it: Capture One hands a new capture the adjustments of an earlier one
+			-- (2026-12-20: 73 of 79 shots came in "kept" with the first shot's values, and a change in jpeg.txt
+			-- never reached them).
+			if styled is "kept" and (fileName ends with ".jpg" or fileName ends with ".jpeg") then
+				set jpegLook to jpegLookNow
+				if jpegLook is not missing value then
+					set g to adjustments of theVariant
+					set temperature of g to item 1 of jpegLook
+					set tint of g to item 2 of jpegLook
+					set saturation of g to item 3 of jpegLook
+					set highlight adjustment of g to item 4 of jpegLook
+					set shadow recovery of g to item 5 of jpegLook
+					if (count of jpegLook) > 5 then set exposure of g to item 6 of jpegLook
+				end if
 			end if
 			-- Capture One leaves a camera JPEG unsharpened (0); a RAW file has its own default
 			set a to adjustments of theVariant
@@ -229,3 +275,72 @@ on whiteBalance(f)
 	end try
 	return missing value
 end whiteBalance
+
+on readJpegLook(f, srcDir)
+	try
+		set linesIn to paragraphs of (read POSIX file f as «class utf8»)
+		if item 1 of linesIn is not srcDir then return missing value
+		set k to (item 2 of linesIn) as real
+		set t to (item 3 of linesIn) as real
+		set s to (item 4 of linesIn) as real
+		set hi to (item 5 of linesIn) as real
+		set sh to (item 6 of linesIn) as real
+		if k < 2000 or k > 10000 or t < -30 or t > 30 then return missing value
+		repeat with x in {s, hi, sh}
+			if x < -100 or x > 100 then return missing value
+		end repeat
+		try
+			if (count of linesIn) > 6 then
+				set ex to (item 7 of linesIn) as real
+				if ex ≥ -2 and ex ≤ 2 then
+					try
+						set faceL to (item 8 of linesIn) as real
+						if faceL ≥ 40 and faceL ≤ 75 then return {k, t, s, hi, sh, ex, faceL}
+					end try
+					return {k, t, s, hi, sh, ex}
+				end if
+			end if
+		end try
+		return {k, t, s, hi, sh}
+	end try
+	return missing value
+end readJpegLook
+
+-- the look with this photo's own line of jpeg-groups.tsv, where it has one
+on groupLook(look, f, stem)
+	try
+		set found to do shell script "/usr/bin/awk -F'\\t' -v s=" & quoted form of stem & " '$1==s{print $2 \"|\" $3 \"|\" $4 \"|\" $5; exit}' " & quoted form of f & " 2>/dev/null"
+		if found is "" then return look
+		set AppleScript's text item delimiters to "|"
+		set parts to text items of found
+		set AppleScript's text item delimiters to ""
+		set k to (item 1 of parts) as real
+		set t to (item 2 of parts) as real
+		set ex to (item 3 of parts) as real
+		set hi to (item 4 of parts) as real
+		if k ≥ 1000 and k ≤ 10000 and t ≥ -30 and t ≤ 30 and ex ≥ -2 and ex ≤ 2 and hi ≥ -100 and hi ≤ 100 then return {k, t, item 3 of look, hi, item 5 of look, ex}
+	on error
+		set AppleScript's text item delimiters to ""
+	end try
+	return look
+end groupLook
+
+-- {kelvin, tint, saturation, highlights, shadows, exposure} with the exposure and highlights this photo
+-- needs for its faces (jpeg_exposure.py, a quarter of a second; 15 seconds at most). Whatever goes wrong
+-- there, the values of jpeg.txt stand.
+on ownExposure(look, kioskDir, srcPath)
+	set base to items 1 thru 6 of look
+	try
+		set cmd to "/usr/bin/perl -e 'alarm shift; exec @ARGV' 15 " & quoted form of (kioskDir & "/face/venv/bin/python") & " " & quoted form of (kioskDir & "/capture-one/jpeg_exposure.py") & " " & quoted form of srcPath & " " & (item 6 of look) & " " & (item 4 of look) & " " & (item 7 of look) & " 2>/dev/null"
+		set answer to do shell script cmd
+		set AppleScript's text item delimiters to tab
+		set parts to text items of answer
+		set AppleScript's text item delimiters to ""
+		set ex to (item 1 of parts) as real
+		set hi to (item 2 of parts) as real
+		if ex ≥ -2 and ex ≤ 2 and hi ≥ -100 and hi ≤ 100 then return {item 1 of look, item 2 of look, item 3 of look, hi, item 5 of look, ex}
+	on error
+		set AppleScript's text item delimiters to ""
+	end try
+	return base
+end ownExposure
