@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Export one event from the kiosk database to a StudioRelay Gallery data file
-// (~/dev/studiorelay-gallery/public/events/<Slug>.json).
+// Export one event from the kiosk database to a StudioRelay Gallery data file. The gallery reads the
+// file online (gallery/<Slug>.json in the photo bucket, see publish-gallery-data.mjs): it holds guests'
+// names and contact details and is NOT kept in the gallery's repo. The working copy on this Mac is
+// storage/gallery-data/<Slug>.json.
 //
 // Photos the kiosk already delivered live in S3 under delivery/<event>/<contact>/<photo>.jpg and
 // are reused as they are. Photos no contact received (sessions without a contact) are uploaded to
@@ -8,9 +10,12 @@
 // unless one is there already, so the script is safe to run again after more sessions.
 //
 // Run with Node 20 from ~/dev/cam:
-//   node scripts/export-gallery.mjs --event <eventId> --slug ANCCHalloween2026 \
-//     --out ../studiorelay-gallery/public/events/ANCCHalloween2026.json \
+//   node scripts/export-gallery.mjs --event <eventId> --slug ANCCHalloween2026 --publish \
 //     --tabs "11:00 – 1:00=13,1:00 – 3:00=15,3:00 – 6:00=24"
+//
+// --slug names the event in the gallery (studiorelay.app/event/<Slug>). --publish puts the finished file
+// online, so the gallery shows it within moments and no deploy is needed; without it only the working
+// copy is written. --out <file> writes the working copy somewhere else.
 //
 // --tabs groups sessions by LOCAL start hour: "<label>=<first hour that is NOT in this tab>".
 // --full-host cdn|s3 picks where the gallery's full-size links point (default s3, which allows
@@ -23,12 +28,23 @@
 // right after its photo as "<filename> · Upscale Edit". The copy in a guest's folder is used when there is
 // one, otherwise the file goes up to the session folder.
 // A thumbnail is made from what the full-size link serves: the override, else the delivered copy
-// in S3 (which can differ from the kiosk's file after a re-send), else the uploaded file.
+// in S3 (which can differ from the kiosk's file after a re-send), else the uploaded file. Where the
+// delivered copy is byte for byte the kiosk's file (S3's ETag is its MD5), the local file is read
+// instead of downloading it.
+//
+// An event of several days is one data file with a group of tabs per day. Export each day's kiosk
+// event into the same file:
+//   --day "Saturday, Dec 5" --prefix d1          first day (tab keys d1t1, d1t2, …)
+//   --day "Sunday, Dec 6" --prefix d2 --merge    next day: the other days in the file are kept
+// With --merge and no working copy on this Mac, the file that is online is the starting point.
+// --skip 1,2 leaves sessions out by number (set-up and test frames shot before the doors open).
 import Database from "better-sqlite3";
 import sharp from "sharp";
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { S3Client, ListObjectsV2Command, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { publishGalleryData, fetchGalleryData } from "./publish-gallery-data.mjs";
 
 const BUCKET = "studiorelay-photos";
 const CDN = "https://d2kzchvzabp5a9.cloudfront.net";
@@ -45,19 +61,25 @@ const args = Object.fromEntries(
   }, [])
 );
 const EVENT_ID = args.event;
-const OUT = args.out;
+const SLUG = args.slug && args.slug !== "true" ? args.slug : null;
+const PUBLISH = args.publish === "true";
+const OUT = args.out && args.out !== "true" ? args.out : SLUG ? new URL(`../storage/gallery-data/${SLUG}.json`, import.meta.url).pathname : null;
 const DB_PATH = args.db ?? new URL("../storage/cam.db", import.meta.url).pathname;
 const FULL_BASE = args["full-host"] === "cdn" ? CDN : S3_BASE;
 const OVERRIDE = args.override && args.override !== "true" ? args.override : null;
 const AS_SHOT = args["as-shot"] === "true";
 const EXTRAS = args.extras && args.extras !== "true" ? args.extras : null;
-if (!EVENT_ID || !OUT) {
-  console.error("usage: export-gallery.mjs --event <eventId> --out <file.json> [--tabs ...] [--full-host cdn|s3]");
+const DAY = args.day && args.day !== "true" ? args.day : null;
+const PREFIX = args.prefix && args.prefix !== "true" ? args.prefix : "";
+const MERGE = args.merge === "true";
+const SKIP = new Set((args.skip && args.skip !== "true" ? args.skip : "").split(",").filter(Boolean).map(Number));
+if (!EVENT_ID || !OUT || (PUBLISH && !SLUG)) {
+  console.error("usage: export-gallery.mjs --event <eventId> --slug <Slug> [--publish] [--out <file.json>] [--tabs ...] [--full-host cdn|s3]");
   process.exit(1);
 }
 const TABS = (args.tabs ?? "All sessions=24").split(",").map((t, i) => {
   const [label, until] = t.split("=");
-  return { key: `t${i + 1}`, name: label.trim(), until: Number(until ?? 24) };
+  return { key: `${PREFIX}t${i + 1}`, name: label.trim(), until: Number(until ?? 24) };
 });
 
 const db = new Database(DB_PATH, { readonly: true });
@@ -71,12 +93,16 @@ if (!event) {
 console.log(`Exporting "${event.name}"`);
 
 // ── What is in S3 already ───────────────────────────────────────────────────
+const etagByKey = new Map();
 async function listKeys(prefix) {
   const keys = [];
   let ContinuationToken;
   do {
     const res = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET, Prefix: prefix, ContinuationToken }));
-    for (const o of res.Contents ?? []) keys.push(o.Key);
+    for (const o of res.Contents ?? []) {
+      keys.push(o.Key);
+      etagByKey.set(o.Key, o.ETag?.replace(/"/g, ""));
+    }
     ContinuationToken = res.IsTruncated ? res.NextContinuationToken : undefined;
   } while (ContinuationToken);
   return keys;
@@ -127,10 +153,16 @@ function localHour(utc) {
 const uploads = []; // { photo, key, file }
 const thumbsToMake = []; // { photo, thumbKey, file | key }
 const counts = { override: 0, "as shot": 0, kiosk: 0, delivered: 0 };
-const out = Object.fromEntries(TABS.map((t) => [t.key, { name: t.name, sessions: [] }]));
+const out = Object.fromEntries(TABS.map((t) => [t.key, { name: t.name, ...(DAY ? { day: DAY } : {}), sessions: [] }]));
+// true when the delivered copy in S3 is the kiosk's own file, so the thumbnail can be made without a download
+function sameAsLocal(key, file) {
+  const etag = etagByKey.get(key);
+  return !!etag && crypto.createHash("md5").update(fs.readFileSync(file)).digest("hex") === etag;
+}
 let photoTotal = 0;
 
 for (const s of sessions) {
+  if (SKIP.has(s.session_number)) continue;
   const all = photosFor.all(s.id);
   if (!all.length) continue;
   // the photos picked on the kiosk, and any other photo a guest of this session received (a second
@@ -162,7 +194,8 @@ for (const s of sessions) {
     const thumbKey = key.replace(/^delivery\//, "thumbs/");
     if (!thumbKeys.has(thumbKey) || args["thumbs-again"] === "true") {
       thumbKeys.add(thumbKey);
-      thumbsToMake.push(showsLocal ? { photo: p, thumbKey, file: src.file } : { photo: p, thumbKey, key });
+      if (showsLocal) thumbsToMake.push({ photo: p, thumbKey, file: src.file });
+      else thumbsToMake.push(sameAsLocal(key, p.full_path) ? { photo: p, thumbKey, file: p.full_path } : { photo: p, thumbKey, key });
     }
     photos.push({
       id: p.id,
@@ -225,7 +258,7 @@ async function pool(items, worker) {
 }
 
 if (args.dry === "true") {
-  console.log(`dry run: would upload ${uploads.length} full-size photos and make ${thumbsToMake.length} thumbnails`);
+  console.log(`dry run: would upload ${uploads.length} full-size photos and make ${thumbsToMake.length} thumbnails (${thumbsToMake.filter((t) => t.key).length} from a download)`);
   console.log("What each photo in the gallery would show:", JSON.stringify(counts));
   console.log(Object.values(out).map((t) => `${t.name}: ${t.sessions.length} sessions`).join("; "));
   process.exit(0);
@@ -248,7 +281,22 @@ await pool(thumbsToMake, async ({ thumbKey, file, key }) => {
 console.log("What each photo in the gallery shows:", JSON.stringify(counts));
 if (thumbsToMake.length) console.log("Picture sizes behind the new thumbnails:", JSON.stringify(sizes));
 
-fs.writeFileSync(OUT, JSON.stringify(out));
+// --merge: the groups of the other days already in the file stay, this day's are replaced
+let result = out;
+let beforeText = fs.existsSync(OUT) ? fs.readFileSync(OUT, "utf8") : null;
+if (MERGE && beforeText === null && SLUG) {
+  beforeText = await fetchGalleryData(SLUG, s3);
+  if (beforeText !== null) console.log(`No working copy at ${OUT}: starting from the file that is online`);
+}
+if (MERGE && beforeText !== null) {
+  const before = JSON.parse(beforeText);
+  const kept = Object.entries(before).filter(([k]) => !(k in out) && !(PREFIX && k.startsWith(PREFIX + "t")));
+  result = Object.fromEntries([...kept, ...Object.entries(out)].sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true })));
+}
+fs.mkdirSync(path.dirname(OUT), { recursive: true });
+fs.writeFileSync(OUT, JSON.stringify(result));
 const sessionTotal = Object.values(out).reduce((n, t) => n + t.sessions.length, 0);
 console.log(`Wrote ${OUT}: ${sessionTotal} sessions, ${photoTotal} photos`);
 for (const t of Object.values(out)) console.log(`  ${t.name}: ${t.sessions.length} sessions`);
+if (PUBLISH) console.log(`Online: ${await publishGalleryData(SLUG, JSON.stringify(result), s3)}`);
+else if (SLUG) console.log(`Not online yet: add --publish, or run  node scripts/publish-gallery-data.mjs ${SLUG} ${OUT}`);
