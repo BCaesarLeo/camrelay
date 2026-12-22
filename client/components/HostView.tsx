@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import { useStore } from "../hooks/useStore";
 import { GuestMatcher } from "./GuestMatcher";
 import { DeliveryPanel } from "./DeliveryPanel";
+import { NetworkPanel } from "./NetworkPanel";
 import { HostPhotos, PanelBoundary, useWideLayout } from "./HostPhotos";
 import type { Event } from "../../shared/types";
 
@@ -259,6 +260,12 @@ export function HostView() {
             + New Event
           </button>
         )}
+      </div>
+
+      {/* Network: the address to open on an iPad */}
+      <div style={styles.section}>
+        <p style={styles.sectionLabel}>Network</p>
+        <NetworkPanel />
       </div>
 
       {/* Delivery Mode */}
