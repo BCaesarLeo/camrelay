@@ -24,6 +24,7 @@ import { startFaceService, suggestionsEnabled, faceServiceConfigured } from "./f
 import { cardsAvailable, cardsEnabled, cardChoices, failOrphanedCards, startCardRetries } from "./ai/cards.js";
 import { findMeRoutes } from "./routes/findme.js";
 import { networkRoutes } from "./routes/network.js";
+import { galleryRoutes } from "./routes/gallery.js";
 import { startCapture } from "./capture/index.js";
 import { startInternetMonitor } from "./delivery/index.js";
 import { startCloudSync, smsEnabled } from "./delivery/cloud.js";
@@ -113,6 +114,7 @@ async function main() {
   await app.register(enhanceRoutes);
   await app.register(suggestionRoutes);
   await app.register(networkRoutes);
+  await app.register(galleryRoutes);
 
   // Config endpoint for frontend
   app.get("/api/config", async () => {

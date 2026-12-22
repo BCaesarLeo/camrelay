@@ -4,6 +4,7 @@ import { useStore } from "../hooks/useStore";
 import { GuestMatcher } from "./GuestMatcher";
 import { DeliveryPanel } from "./DeliveryPanel";
 import { NetworkPanel } from "./NetworkPanel";
+import { GalleryPanel } from "./GalleryPanel";
 import { HostPhotos, PanelBoundary, useWideLayout } from "./HostPhotos";
 import type { Event } from "../../shared/types";
 
@@ -448,6 +449,12 @@ export function HostView() {
       <div style={styles.section}>
         <p style={styles.sectionLabel}>Sending</p>
         <DeliveryPanel />
+      </div>
+
+      {/* End of day: this event's photos into the online gallery */}
+      <div style={styles.section}>
+        <p style={styles.sectionLabel}>Gallery</p>
+        <GalleryPanel />
       </div>
 
       {/* Capture Mode */}
